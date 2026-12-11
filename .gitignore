@@ -1,6 +1,4 @@
-# 個資與密碼：只留在老師電腦
+private/
 *.local.*
-data/
-node_modules/
 .DS_Store
 .claude/

@@ -1,217 +1,127 @@
-/* SEL 感恩微行動挑戰牆 — 前端程式 */
+/* SEL 感恩微行動挑戰 — 免後端版：做成感恩卡片圖，分享到班級 LINE 群組 */
 (function () {
   'use strict';
-  var $ = function (s, el) { return (el || document).querySelector(s); };
-  var $$ = function (s, el) { return Array.prototype.slice.call((el || document).querySelectorAll(s)); };
-  var esc = function (s) {
-    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-    });
-  };
+  var $ = function (s) { return document.querySelector(s); };
+  var $$ = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
   var selByKey = {}; SEL.forEach(function (s) { selByKey[s.key] = s; });
   var taskById = {}; TASKS.forEach(function (t) { taskById[t.id] = t; });
+  var store = {
+    get: function (k, d) { try { var v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } },
+    set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 無痕模式 */ } }
+  };
 
-  var state = { roster: {}, posts: [], filter: 'all', hlSel: null, token: sessionStorage.getItem('teacherToken') || '' };
-  var current = { task: null, image: '' };
-  var me = JSON.parse(localStorage.getItem('selMe') || 'null'); // 記住這台裝置上次選的同學
+  var roster = null;                 // 解鎖後的名單；沒有解鎖碼時為 null，改用手動輸入
+  var me = store.get('selMe', null); // 這支手機上次選的同學 {classId, seat, name}
+  var done = store.get('selDone', {}); // {"101-09": [12, 5]} 這支手機做過的任務
+  var hlSel = null;
+  var cur = { task: null, photo: null, cardBlob: null, cardName: '', text: '' };
 
-  // ---------- API（Google Apps Script 或本機預覽伺服器） ----------
-  var isLocal = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
-  var API_URL = (window.SEL_API_URL || '').trim() || (isLocal ? '/api' : '');
-  function api(action, data) {
-    if (!API_URL) return Promise.reject(new Error('網站還沒連接後端，請通知老師'));
-    var req;
-    if (action === 'state') {
-      req = fetch(API_URL + '?action=state&t=' + Date.now());
-    } else {
-      var body = Object.assign({ action: action, token: state.token }, data || {});
-      // 用 text/plain 送出，避免瀏覽器對 Apps Script 發出跨網域預檢請求
-      req = fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+  // ---------- 解鎖名單（解鎖碼在老師給的連結 #k=… 裡，不會傳到任何伺服器） ----------
+  function b64(s) { return Uint8Array.from(atob(s), function (c) { return c.charCodeAt(0); }); }
+  function unlockRoster() {
+    var m = /[#&]k=([\w-]+)/.exec(location.hash);
+    if (m) {
+      store.set('selKey', m[1]);
+      history.replaceState(null, '', location.pathname + location.search); // 網址列不顯示解鎖碼
     }
-    return req.then(function (r) {
-      if (!r.ok) throw new Error('連線失敗，請再試一次');
-      return r.json();
-    }, function () { throw new Error('網路連線不穩，請再試一次'); }).then(function (d) {
-      if (d && d.error) {
-        if (/請先登入/.test(d.error) && state.token) setTeacher('');
-        throw new Error(d.error);
-      }
-      return d;
-    });
+    var pass = (m && m[1]) || store.get('selKey', '');
+    var enc = window.SEL_ROSTER_ENC;
+    if (!pass || !enc || !window.crypto || !crypto.subtle) return Promise.resolve(null);
+    var te = new TextEncoder();
+    return crypto.subtle.importKey('raw', te.encode(pass), 'PBKDF2', false, ['deriveKey'])
+      .then(function (base) {
+        return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64(enc.salt), iterations: 150000, hash: 'SHA-256' },
+          base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      })
+      .then(function (key) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(enc.iv) }, key, b64(enc.data)); })
+      .then(function (buf) { return JSON.parse(new TextDecoder().decode(buf)); })
+      .catch(function () { return null; });
   }
-  function load() {
-    return api('state').then(function (d) {
-      state.roster = d.roster; state.posts = d.posts; state.loaded = true;
-      renderGrid(); renderWall();
-    }).catch(function (err) {
-      state.loaded = true; renderWall();
-      toast('⚠️ 讀取資料失敗：' + err.message);
-    });
-  }
-  // 照片若無法直接顯示（學校帳號不允許公開連結），改向後端要圖片內容
-  var imgCache = {};
-  function fixImage(img) {
-    var id = img.getAttribute('data-imgid');
-    if (!id || img.getAttribute('data-retried')) return;
-    img.setAttribute('data-retried', '1');
-    (imgCache[id] = imgCache[id] || api('image', { id: id })).then(function (d) { img.src = d.dataUrl; })
-      .catch(function () { img.alt = '（照片暫時無法顯示）'; });
-  }
-  document.addEventListener('error', function (e) {
-    if (e.target && e.target.tagName === 'IMG' && e.target.hasAttribute('data-imgid')) fixImage(e.target);
-  }, true);
 
   // ---------- SEL 徽章 ----------
-  function renderBadges() {
-    $('#selBadges').innerHTML = SEL.map(function (s) {
-      return '<button type="button" class="sel-badge" data-sel="' + s.key + '">' + s.icon + ' ' + esc(s.name) + '</button>';
-    }).join('');
-    $('#selBadges').addEventListener('click', function (e) {
-      var b = e.target.closest('[data-sel]'); if (!b) return;
-      state.hlSel = state.hlSel === b.dataset.sel ? null : b.dataset.sel;
-      $$('.sel-badge').forEach(function (x) { x.classList.toggle('on', x.dataset.sel === state.hlSel); });
-      var box = $('#selExplain');
-      if (state.hlSel) {
-        var s = selByKey[state.hlSel];
-        var list = TASKS.filter(function (t) { return t.sel === s.key; }).map(function (t) { return t.id + '.' + t.name; }).join('、');
-        box.innerHTML = '<strong>' + s.icon + ' ' + esc(s.name) + '：</strong>' + esc(s.desc) +
-          '<br>📌 對應任務（已用橘色框標出）：' + esc(list);
-        box.hidden = false;
-      } else { box.hidden = true; }
-      renderGrid();
-    });
-  }
+  $('#selBadges').innerHTML = SEL.map(function (s) {
+    return '<button type="button" class="sel-badge" data-sel="' + s.key + '">' + s.icon + ' ' + s.name + '</button>';
+  }).join('');
+  $('#selBadges').addEventListener('click', function (e) {
+    var b = e.target.closest('[data-sel]'); if (!b) return;
+    hlSel = hlSel === b.dataset.sel ? null : b.dataset.sel;
+    $$('.sel-badge').forEach(function (x) { x.classList.toggle('on', x.dataset.sel === hlSel); });
+    var box = $('#selExplain');
+    if (hlSel) {
+      var s = selByKey[hlSel];
+      var list = TASKS.filter(function (t) { return t.sel === s.key; }).map(function (t) { return t.id + '.' + t.name; }).join('、');
+      box.innerHTML = '<strong>' + s.icon + ' ' + s.name + '：</strong>' + s.desc + '<br>📌 對應任務（已用橘色框標出）：' + list;
+      box.hidden = false;
+    } else box.hidden = true;
+    renderGrid();
+  });
 
   // ---------- 5×5 任務矩陣 ----------
-  function doneCount(taskId) {
-    var seen = {};
-    state.posts.forEach(function (p) { if (p.taskId === taskId) seen[p.classId + '-' + p.seat] = 1; });
-    return Object.keys(seen).length;
-  }
-  function iDid(taskId) {
-    return !!me && state.posts.some(function (p) { return p.taskId === taskId && p.classId === me.classId && p.seat === me.seat; });
-  }
+  function myKey() { return me ? me.classId + '-' + me.seat : ''; }
+  function myDone() { return (me && done[myKey()]) || []; }
   function renderGrid() {
+    var mine = myDone();
     $('#taskGrid').innerHTML = TASKS.map(function (t) {
-      var n = doneCount(t.id);
-      var cls = 'cell' + (state.hlSel === t.sel ? ' hl' : '') + (iDid(t.id) ? ' mine' : '');
-      return '<button type="button" class="' + cls + '" data-task="' + t.id + '" aria-label="任務 ' + t.id + '：' + esc(t.name) +
-        (n ? '，已有 ' + n + ' 人完成' : '') + '">' +
-        '<span class="no">' + t.id + '</span>' +
-        (n ? '<span class="done">已有 ' + n + ' 人完成</span>' : '') +
-        '<span class="ico" aria-hidden="true">' + t.icon + '</span>' +
-        '<span class="name">' + esc(t.name) + '</span></button>';
+      var did = mine.indexOf(t.id) >= 0;
+      return '<button type="button" class="cell' + (hlSel === t.sel ? ' hl' : '') + (did ? ' mine' : '') +
+        '" data-task="' + t.id + '" aria-label="任務 ' + t.id + '：' + t.name + (did ? '（我做過）' : '') + '">' +
+        '<span class="no">' + t.id + '</span><span class="ico" aria-hidden="true">' + t.icon + '</span>' +
+        '<span class="name">' + t.name + '</span></button>';
     }).join('');
+    var p = $('#progress');
+    if (me && mine.length) {
+      p.innerHTML = '🌟 <strong>' + me.name + '</strong>，你已經完成 <strong>' + mine.length + ' / 25</strong> 個微行動，繼續加油！';
+      p.hidden = false;
+    } else p.hidden = true;
   }
   $('#taskGrid').addEventListener('click', function (e) {
-    var c = e.target.closest('[data-task]'); if (c) openPost(Number(c.dataset.task));
+    var c = e.target.closest('[data-task]'); if (c) openTask(Number(c.dataset.task));
   });
 
-  // ---------- 分享牆 ----------
-  function fmtTime(iso) {
-    var d = new Date(iso);
-    return d.toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
-  }
-  function renderWall() {
-    var list = state.posts.filter(function (p) { return state.filter === 'all' || p.classId === state.filter; });
-    if (!state.loaded) {
-      $('#wall').innerHTML = '<div class="empty">⏳ 分享牆載入中，請稍等幾秒…</div>';
-      return;
-    }
-    if (!list.length) {
-      $('#wall').innerHTML = '<div class="empty">🌱 這裡還沒有分享，點上面的任務格子，當第一個完成的人吧！</div>';
-      return;
-    }
-    var teacher = !!state.token;
-    $('#wall').innerHTML = list.map(function (p) {
-      var t = taskById[p.taskId] || { icon: '🌱' };
-      var h = '<article class="card" data-id="' + esc(p.id) + '">' +
-        '<div class="card-head"><div class="card-task">' + t.icon + ' 任務 ' + p.taskId + '｜' + esc(p.taskName) + '</div>' +
-        '<div class="card-who">👤 ' + esc(p.classId + ' ' + p.seat + ' ' + p.name) + '</div></div>' +
-        '<div class="card-body">' +
-        '<div class="q"><b>😌 我的心情</b>' + esc(p.feel) + '</div>' +
-        '<div class="q"><b>🙏 我發現／我想感謝</b>' + esc(p.thanks) + '</div>' +
-        '<div class="q"><b>💪 心韌性自我鼓勵</b>' + esc(p.resilience) + '</div></div>' +
-        (p.image ? '<img src="' + esc(p.image) + '" alt="' + esc(p.name) + ' 的微行動照片" loading="lazy" referrerpolicy="no-referrer" data-zoom' +
-          (p.imageId ? ' data-imgid="' + esc(p.imageId) + '"' : '') + '>' : '') +
-        '<div class="card-time">🕒 ' + fmtTime(p.createdAt) + '</div>';
-      if (p.feedback) {
-        h += '<div class="feedback"><b>💌 老師的暖心回饋</b>' + esc(p.feedback.text) + '</div>';
-      }
-      if (teacher) {
-        h += '<div class="teacher-box"><label class="label" for="fb-' + esc(p.id) + '" style="margin-top:0">✏️ 老師回饋' + (p.feedback ? '（修改）' : '') + '</label>' +
-          '<textarea id="fb-' + esc(p.id) + '" maxlength="500" placeholder="寫一句鼓勵的話…">' + esc(p.feedback ? p.feedback.text : '') + '</textarea>' +
-          '<div class="row"><button type="button" class="btn" data-act="feedback">送出回饋</button>' +
-          '<button type="button" class="btn-danger" data-act="delete">刪除貼文</button></div></div>';
-      }
-      return h + '</article>';
-    }).join('');
-  }
-  $('#filters').addEventListener('click', function (e) {
-    var b = e.target.closest('[data-filter]'); if (!b) return;
-    state.filter = b.dataset.filter;
-    $$('.filter').forEach(function (x) { x.classList.toggle('on', x === b); });
-    renderWall();
-  });
-  $('#wall').addEventListener('click', function (e) {
-    var img = e.target.closest('[data-zoom]');
-    if (img) { $('#lightboxImg').src = img.src; $('#lightbox').hidden = false; return; }
-    var b = e.target.closest('[data-act]'); if (!b) return;
-    var card = b.closest('.card'), id = card.dataset.id;
-    if (b.dataset.act === 'feedback') {
-      var text = $('textarea', card).value.trim();
-      b.disabled = true;
-      api('feedback', { id: id, text: text })
-        .then(function () { toast(text ? '💌 回饋已送出，全班都看得到' : '已清除回饋'); return load(); })
-        .catch(function (err) { toast('⚠️ ' + err.message); })
-        .then(function () { b.disabled = false; });
-    } else if (b.dataset.act === 'delete') {
-      if (!confirm('確定要刪除這則貼文嗎？刪除後無法復原。')) return;
-      api('delete', { id: id })
-        .then(function () { toast('已刪除貼文'); return load(); })
-        .catch(function (err) { toast('⚠️ ' + err.message); });
-    }
-  });
-
-  // ---------- 學生發表視窗 ----------
-  function fillClassOptions(sel, withPlaceholder) {
-    sel.innerHTML = (withPlaceholder ? '<option value="">— 請選擇班級 —</option>' : '') +
-      Object.keys(state.roster).map(function (k) { return '<option value="' + k + '">' + esc(state.roster[k].label) + '</option>'; }).join('');
-  }
+  // ---------- 填寫視窗 ----------
   function fillStudents(classId, seat) {
-    var s = $('#stuSel'), cls = state.roster[classId];
-    if (!cls) { s.innerHTML = '<option value="">— 請先選班級 —</option>'; s.disabled = true; return; }
-    s.innerHTML = '<option value="">— 請選擇座號姓名 —</option>' + cls.students.map(function (x) {
-      return '<option value="' + esc(x.seat) + '"' + (x.seat === seat ? ' selected' : '') + '>' + esc(x.seat + ' ' + x.name) + '</option>';
+    var s = $('#stuSel');
+    var list = roster && roster[classId] ? roster[classId].students : null;
+    if (!list) { s.innerHTML = '<option value="">— 請先選班級 —</option>'; s.disabled = true; return; }
+    s.innerHTML = '<option value="">— 請選擇座號姓名 —</option>' + list.map(function (x) {
+      return '<option value="' + x.seat + '"' + (x.seat === seat ? ' selected' : '') + '>' + x.seat + ' ' + x.name + '</option>';
     }).join('');
     s.disabled = false;
   }
-  function openPost(taskId) {
-    var t = taskById[taskId]; current.task = t; current.image = '';
+  function openTask(id) {
+    var t = taskById[id]; cur.task = t;
     $('#postTitle').textContent = t.icon + ' 任務 ' + t.id + '：' + t.name;
     var s = selByKey[t.sel];
     $('#postSel').textContent = '這個行動練習的是：' + s.icon + ' ' + s.name + '（' + s.desc + '）';
     $('#postForm').reset();
-    fillClassOptions($('#classSel'), true);
-    if (me && state.roster[me.classId]) { $('#classSel').value = me.classId; fillStudents(me.classId, me.seat); }
-    else fillStudents('');
+    $('#pickBox').hidden = !roster; $('#typeBox').hidden = !!roster;
+    if (me) {
+      $('#classSel').value = me.classId;
+      if (roster) fillStudents(me.classId, me.seat);
+      else { $('#seatIn').value = me.seat; $('#nameIn').value = me.name; }
+    } else fillStudents('');
     $('#f3').value = '當我遇到困難時，我可以運用【' + t.name + '】來調適自己！';
-    $('#preview').hidden = true; $('#postMsg').textContent = '';
-    openModal('#postModal');
+    cur.photo = null; $('#preview').hidden = true; $('#postMsg').textContent = '';
+    showForm();
+    $('#postModal').hidden = false; document.body.style.overflow = 'hidden'; $('#postModal').scrollTop = 0;
   }
+  function showForm() { $('#postForm').hidden = false; $('#resultView').hidden = true; $('#postModal').scrollTop = 0; }
+  function closeModal() { $('#postModal').hidden = true; document.body.style.overflow = ''; }
   $('#classSel').addEventListener('change', function () { fillStudents(this.value); });
+  $$('[data-close]').forEach(function (b) { b.addEventListener('click', closeModal); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !$('#postModal').hidden) closeModal(); });
+  $('#editBtn').addEventListener('click', showForm);
 
-  // 照片：讀檔 → 等比縮到最長邊 1280px → 轉 JPEG 壓縮
-  function compress(file) {
+  // 照片：讀進來後縮到最長邊 1600px，給卡片用
+  function loadPhoto(file) {
     return new Promise(function (resolve, reject) {
       var img = new Image(), url = URL.createObjectURL(file);
       img.onload = function () {
-        var max = 1280, w = img.naturalWidth, h = img.naturalHeight, r = Math.min(1, max / Math.max(w, h));
-        var c = document.createElement('canvas'); c.width = Math.round(w * r); c.height = Math.round(h * r);
-        var ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-        ctx.drawImage(img, 0, 0, c.width, c.height);
-        URL.revokeObjectURL(url);
-        resolve(c.toDataURL('image/jpeg', 0.78));
+        var r = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+        var c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * r); c.height = Math.round(img.naturalHeight * r);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url); resolve(c);
       };
       img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('這張照片無法讀取，請換一張')); };
       img.src = url;
@@ -221,126 +131,164 @@
     var f = e.target.files && e.target.files[0]; e.target.value = '';
     if (!f) return;
     $('#postMsg').textContent = '照片處理中…';
-    compress(f).then(function (data) {
-      current.image = data; $('#previewImg').src = data; $('#preview').hidden = false; $('#postMsg').textContent = '';
+    loadPhoto(f).then(function (c) {
+      cur.photo = c; $('#previewImg').src = c.toDataURL('image/jpeg', 0.8);
+      $('#preview').hidden = false; $('#postMsg').textContent = '';
     }).catch(function (err) { $('#postMsg').textContent = '⚠️ ' + err.message; });
   }
   $('#camInput').addEventListener('change', onPhoto);
   $('#fileInput').addEventListener('change', onPhoto);
-  $('#removePhoto').addEventListener('click', function () { current.image = ''; $('#preview').hidden = true; });
+  $('#removePhoto').addEventListener('click', function () { cur.photo = null; $('#preview').hidden = true; });
+
+  // ---------- 畫感恩卡片 ----------
+  var FONT = '"PingFang TC","Noto Sans TC","Microsoft JhengHei","Heiti TC",sans-serif';
+  var INK = '#2C221E', ORANGE = '#E67E22', PAPER = '#FDF8F0', LINE = '#E2CFB2';
+  function wrap(ctx, text, maxW) {
+    var lines = [], line = '';
+    Array.from(String(text)).forEach(function (ch) {
+      if (ch === '\n') { lines.push(line); line = ''; return; }
+      if (ctx.measureText(line + ch).width > maxW && line) { lines.push(line); line = ch; } else line += ch;
+    });
+    if (line) lines.push(line);
+    return lines;
+  }
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+  function drawCard(d) {
+    var W = 1080, P = 60, IW = W - P * 2;
+    var c = document.createElement('canvas'), ctx = c.getContext('2d');
+    // 先算高度，再畫
+    function layout(draw) {
+      var y = 0;
+      if (draw) { ctx.fillStyle = PAPER; ctx.fillRect(0, 0, W, c.height); ctx.fillStyle = ORANGE; ctx.fillRect(0, 0, W, 130); }
+      ctx.fillStyle = INK; ctx.textBaseline = 'middle';
+      ctx.font = 'bold 40px ' + FONT;
+      if (draw) ctx.fillText('🌱 YPHS 練出我的心韌性｜21天微行動挑戰', P, 66);
+      y = 190;
+      ctx.font = 'bold 58px ' + FONT;
+      wrap(ctx, d.task.icon + ' 任務 ' + d.task.id + '｜' + d.task.name, IW).forEach(function (l) { if (draw) ctx.fillText(l, P, y); y += 74; });
+      ctx.font = 'bold 36px ' + FONT;
+      if (draw) ctx.fillText('練習能力：' + d.sel.icon + ' ' + d.sel.name, P, y);
+      y += 64;
+      ctx.font = 'bold 44px ' + FONT;
+      if (draw) ctx.fillText('👤 ' + d.who, P, y);
+      y += 60;
+      [['😌 我的心情', d.feel], ['🙏 我發現／我想感謝', d.thanks], ['💪 心韌性自我鼓勵', d.res]].forEach(function (q) {
+        ctx.font = '40px ' + FONT;
+        var lines = wrap(ctx, q[1], IW - 60);
+        var h = 40 + 50 + lines.length * 56 + 20;
+        if (draw) {
+          ctx.fillStyle = '#FFFFFF'; roundRect(ctx, P, y, IW, h, 24); ctx.fill();
+          ctx.strokeStyle = LINE; ctx.lineWidth = 4; ctx.stroke();
+          ctx.fillStyle = INK; ctx.font = 'bold 36px ' + FONT; ctx.fillText(q[0], P + 30, y + 46);
+          ctx.font = '40px ' + FONT;
+          lines.forEach(function (l, i) { ctx.fillText(l, P + 30, y + 112 + i * 56); });
+        }
+        y += h + 24;
+      });
+      if (d.photo) {
+        var pw = IW, ph = Math.round(d.photo.height * pw / d.photo.width), sy = 0, sh = d.photo.height;
+        if (ph > 1000) { sh = Math.round(d.photo.width * 1000 / pw); sy = Math.round((d.photo.height - sh) / 2); ph = 1000; }
+        if (draw) {
+          ctx.save(); roundRect(ctx, P, y, pw, ph, 24); ctx.clip();
+          ctx.drawImage(d.photo, 0, sy, d.photo.width, sh, P, y, pw, ph); ctx.restore();
+        }
+        y += ph + 30;
+      }
+      ctx.font = 'bold 32px ' + FONT;
+      if (draw) {
+        ctx.fillStyle = LINE; ctx.fillRect(P, y, IW, 4); ctx.fillStyle = INK;
+        ctx.fillText('🗓️ ' + d.date, P, y + 50);
+        ctx.textAlign = 'right'; ctx.fillText('#感恩微行動 #心韌性', W - P, y + 50); ctx.textAlign = 'left';
+      }
+      return y + 100;
+    }
+    c.width = W; c.height = 10;
+    c.height = layout(false);
+    layout(true);
+    return c;
+  }
+  function today() {
+    var d = new Date(), w = '日一二三四五六'.charAt(d.getDay());
+    return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + '（' + w + '）';
+  }
 
   $('#postForm').addEventListener('submit', function (e) {
     e.preventDefault();
-    var classId = $('#classSel').value, seat = $('#stuSel').value;
-    var msg = $('#postMsg');
+    var msg = $('#postMsg'), classId = $('#classSel').value, seat, name;
     if (!classId) { msg.textContent = '⚠️ 請先選擇你的班級'; $('#classSel').focus(); return; }
-    if (!seat) { msg.textContent = '⚠️ 請選擇你的座號和名字'; $('#stuSel').focus(); return; }
-    var body = { classId: classId, seat: seat, taskId: current.task.id,
-      feel: $('#f1').value, thanks: $('#f2').value, resilience: $('#f3').value, image: current.image };
-    var btn = $('#submitBtn'); btn.disabled = true; btn.textContent = '送出中，請稍等…';
-    api('post', body).then(function (post) {
-      me = { classId: classId, seat: seat }; localStorage.setItem('selMe', JSON.stringify(me));
-      state.posts.unshift(post);
-      closeModal('#postModal');
-      renderGrid(); renderWall();
-      toast('🎉 分享成功！謝謝你，' + post.name + '！');
-      document.getElementById('wallTitle').scrollIntoView({ behavior: 'smooth' });
-    }).catch(function (err) { msg.textContent = '⚠️ ' + err.message; })
-      .then(function () { btn.disabled = false; btn.textContent = '🌱 送出我的微行動分享'; });
+    if (roster) {
+      seat = $('#stuSel').value;
+      if (!seat) { msg.textContent = '⚠️ 請選擇你的座號和名字'; $('#stuSel').focus(); return; }
+      roster[classId].students.forEach(function (s) { if (s.seat === seat) name = s.name; });
+    } else {
+      seat = $('#seatIn').value.trim().replace(/\D/g, ''); name = $('#nameIn').value.trim();
+      if (!seat) { msg.textContent = '⚠️ 請填你的座號'; $('#seatIn').focus(); return; }
+      if (!name) { msg.textContent = '⚠️ 請填你的名字'; $('#nameIn').focus(); return; }
+      if (seat.length === 1) seat = '0' + seat;
+    }
+    var feel = $('#f1').value.trim(), thanks = $('#f2').value.trim(), res = $('#f3').value.trim();
+    if (!feel || !thanks || !res) { msg.textContent = '⚠️ 三句話都要寫一點喔'; return; }
+    msg.textContent = '';
+
+    me = { classId: classId, seat: seat, name: name }; store.set('selMe', me);
+    var t = cur.task, who = classId + ' ' + seat + ' ' + name;
+    var canvas = drawCard({ task: t, sel: selByKey[t.sel], who: who, feel: feel, thanks: thanks, res: res, photo: cur.photo, date: today() });
+    cur.cardName = 'SEL感恩卡_任務' + t.id + '_' + classId + seat + name + '.jpg';
+    cur.text = '【SEL 感恩微行動】任務 ' + t.id + '｜' + t.name + '\n👤 ' + who +
+      '\n😌 我的心情：' + feel + '\n🙏 我發現／我想感謝：' + thanks + '\n💪 ' + res + '\n#感恩微行動 #心韌性';
+    canvas.toBlob(function (blob) {
+      cur.cardBlob = blob;
+      var img = $('#cardImg'); if (img.src) URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(blob);
+      var list = done[myKey()] || [];
+      if (list.indexOf(t.id) < 0) list.push(t.id);
+      done[myKey()] = list; store.set('selDone', done); renderGrid();
+      $('#postForm').hidden = true; $('#resultView').hidden = false; $('#postModal').scrollTop = 0;
+      var canShareFile = navigator.canShare && navigator.canShare({ files: [new File([blob], cur.cardName, { type: 'image/jpeg' })] });
+      $('#shareBtn').hidden = !canShareFile;
+      $('#doneMsg').innerHTML = canShareFile
+        ? '🎉 卡片做好了！按「<strong>分享到 LINE 群組</strong>」→ 選 <strong>LINE</strong> → 選<strong>班級群組</strong>就完成了。'
+        : '🎉 卡片做好了！按「<strong>存到手機相簿／下載圖片</strong>」，再到班級 LINE 群組傳送這張圖片。';
+      $('#shareTip').textContent = canShareFile ? '' :
+        '💡 這台裝置不支援直接分享圖片：請按「存到手機相簿／下載圖片」，再到 LINE 群組按「＋」傳送這張圖片。';
+    }, 'image/jpeg', 0.9);
   });
 
-  // ---------- 教師模式 ----------
-  function setTeacher(token) {
-    state.token = token;
-    if (token) sessionStorage.setItem('teacherToken', token); else sessionStorage.removeItem('teacherToken');
-    $('#teacherPanel').hidden = !token; $('#teacherTag').hidden = !token; $('#teacherBtn').hidden = !!token;
-    renderWall();
-  }
-  $('#teacherBtn').addEventListener('click', function () {
-    $('#loginForm').reset(); $('#loginMsg').textContent = ''; openModal('#loginModal'); $('#pwd').focus();
+  // ---------- 分享／下載／複製 ----------
+  $('#shareBtn').addEventListener('click', function () {
+    var file = new File([cur.cardBlob], cur.cardName, { type: 'image/jpeg' });
+    navigator.share({ files: [file] }).then(function () { toast('🎉 分享成功，謝謝你！'); })
+      .catch(function (err) { if (err && err.name !== 'AbortError') toast('⚠️ 分享沒有成功，請改用「存到手機相簿」'); });
   });
-  $('#loginForm').addEventListener('submit', function (e) {
-    e.preventDefault();
-    api('login', { password: $('#pwd').value }).then(function (d) {
-      setTeacher(d.token); closeModal('#loginModal'); toast('👩‍🏫 已進入教師模式');
-      $('#teacherPanel').scrollIntoView({ behavior: 'smooth' });
-    }).catch(function (err) { $('#loginMsg').textContent = '⚠️ ' + err.message; });
+  $('#downloadBtn').addEventListener('click', function () {
+    var a = document.createElement('a'); a.href = URL.createObjectURL(cur.cardBlob); a.download = cur.cardName;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+    toast('💾 已下載卡片，可以到 LINE 群組傳送這張圖片');
   });
-  $('#logoutBtn').addEventListener('click', function () {
-    api('logout').catch(function () {}); setTeacher(''); toast('已登出教師模式');
-  });
-  $$('[data-export]').forEach(function (b) {
-    b.addEventListener('click', function () {
-      var id = b.dataset.export;
-      toast('匯出中，請稍等…');
-      api('export', { classId: id })
-        .then(function (d) {
-          var blob = new Blob(['\uFEFF' + d.csv], { type: 'text/csv;charset=utf-8' }); // BOM 讓 Excel 正確顯示中文
-          var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-          a.download = 'SEL感恩微行動_' + (id === 'all' ? '全部班級' : id) + '.csv';
-          document.body.appendChild(a); a.click(); a.remove();
-          setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
-        }).catch(function (err) { toast('⚠️ ' + err.message); });
-    });
-  });
-  function rosterToText(classId) {
-    return (state.roster[classId] ? state.roster[classId].students : []).map(function (s) { return s.seat + ' ' + s.name; }).join('\n');
-  }
-  $('#rosterBtn').addEventListener('click', function () {
-    fillClassOptions($('#rosterClass'), false);
-    $('#rosterText').value = rosterToText($('#rosterClass').value);
-    $('#rosterMsg').textContent = ''; openModal('#rosterModal');
-  });
-  $('#rosterClass').addEventListener('change', function () { $('#rosterText').value = rosterToText(this.value); $('#rosterMsg').textContent = ''; });
-  $('#rosterForm').addEventListener('submit', function (e) {
-    e.preventDefault();
-    var bad = [], students = [];
-    $('#rosterText').value.split(/\r?\n/).forEach(function (line) {
-      line = line.trim(); if (!line) return;
-      var m = /^(\d{1,3})[\s.、,，]+(.+)$/.exec(line);
-      if (!m) { bad.push(line); return; }
-      students.push({ seat: m[1].padStart(2, '0'), name: m[2].trim() });
-    });
-    if (bad.length) { $('#rosterMsg').textContent = '⚠️ 這幾行格式不對：' + bad.join('、'); return; }
-    var classId = $('#rosterClass').value;
-    api('roster', { classId: classId, students: students }).then(function (d) {
-      state.roster = d.roster; $('#rosterText').value = rosterToText(classId);
-      $('#rosterMsg').textContent = '✅ 已儲存，' + state.roster[classId].label + '共 ' + state.roster[classId].students.length + ' 人';
-    }).catch(function (err) { $('#rosterMsg').textContent = '⚠️ ' + err.message; });
+  $('#copyBtn').addEventListener('click', function () {
+    var ok = function () { toast('📋 已複製！到 LINE 群組長按輸入框「貼上」'); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(cur.text).then(ok, fallbackCopy);
+    } else fallbackCopy();
+    function fallbackCopy() {
+      var ta = document.createElement('textarea'); ta.value = cur.text; document.body.appendChild(ta);
+      ta.select(); try { document.execCommand('copy'); ok(); } catch (e) { toast('⚠️ 複製失敗'); } ta.remove();
+    }
   });
 
-  // ---------- 視窗與提示 ----------
-  var lastFocus = null;
-  function openModal(sel) { lastFocus = document.activeElement; $(sel).hidden = false; document.body.style.overflow = 'hidden'; $(sel).scrollTop = 0; }
-  function closeModal(sel) {
-    $(sel).hidden = true;
-    if (!$$('.modal').some(function (m) { return !m.hidden; })) document.body.style.overflow = '';
-    if (lastFocus && lastFocus.focus) lastFocus.focus({ preventScroll: true });
-  }
-  $$('.modal').forEach(function (m) {
-    m.addEventListener('click', function (e) {
-      if (e.target.closest('[data-close]')) closeModal('#' + m.id);
-    });
-  });
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') $$('.modal').forEach(function (m) { if (!m.hidden) closeModal('#' + m.id); });
-  });
   var toastTimer;
   function toast(text) {
     var t = $('#toast'); t.textContent = text; t.hidden = false;
-    clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 3200);
+    clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 3500);
   }
 
-  $('#lightbox').addEventListener('click', function () { this.hidden = true; $('#lightboxImg').src = ''; });
-
   // ---------- 啟動 ----------
-  renderBadges();
   renderGrid();
-  setTeacher(state.token);
-  load();
-  // 每 60 秒自動更新，看到其他同學的新分享（正在打字時不打斷）
-  setInterval(function () {
-    var typing = document.activeElement && /TEXTAREA|INPUT|SELECT/.test(document.activeElement.tagName);
-    if (!typing && $$('.modal').every(function (m) { return m.hidden; })) load();
-  }, 60000);
+  function tryUnlock() { unlockRoster().then(function (r) { if (r) roster = r; }); }
+  tryUnlock();
+  window.addEventListener('hashchange', tryUnlock);
 })();
