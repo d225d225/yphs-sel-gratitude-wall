@@ -1,0 +1,10 @@
+{
+  "name": "yphs-sel-gratitude-wall",
+  "version": "1.0.0",
+  "description": "YPHS 練出我的心韌性｜SEL 感恩微行動挑戰牆",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
