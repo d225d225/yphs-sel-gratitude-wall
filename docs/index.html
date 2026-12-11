@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YPHS 練出我的心韌性｜SEL 感恩微行動挑戰牆</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌱</text></svg>">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="school">🌱 永平高中進修部・感恩月</div>
+      <div class="teacher-area">
+        <span id="teacherTag" class="teacher-tag" hidden>👩‍🏫 教師模式</span>
+        <button id="teacherBtn" class="btn-quiet" type="button">教師管理登入</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <h1>YPHS【練出我的心韌性｜21天微行動挑戰】</h1>
+      <div class="intro">
+        <p><strong>什麼是 SEL（社會情緒學習）？</strong>就是練習「照顧自己的心、也溫暖身邊的人」。
+          我們從<strong>自我覺察、自我管理、社會覺察、人際技巧、負責任的決定</strong>五大核心能力出發，
+          每天只做<strong>一件小小的感恩或自我照顧行動</strong>，慢慢累積面對困難的心理韌性。</p>
+        <p class="how">👉 <strong>怎麼參加：</strong>點下面任一個任務格子 → 選自己的班級和名字 → 寫三句話、拍張照 → 送出！</p>
+      </div>
+      <div class="sel-badges" id="selBadges" aria-label="SEL 五大能力，點一下可看對應的任務"></div>
+      <div class="sel-explain" id="selExplain" hidden></div>
+    </section>
+
+    <section aria-labelledby="gridTitle">
+      <h2 id="gridTitle" class="section-title">🧩 25 個微行動任務（點格子開始挑戰）</h2>
+      <div class="grid" id="taskGrid"></div>
+    </section>
+
+    <section id="teacherPanel" class="teacher-panel" hidden>
+      <h2 class="section-title">👩‍🏫 教師管理工具</h2>
+      <div class="teacher-tools">
+        <span class="tool-label">匯出完成紀錄（CSV，可用 Excel 開）：</span>
+        <button class="btn" data-export="101">高一 101</button>
+        <button class="btn" data-export="201">高二 201</button>
+        <button class="btn" data-export="301">高三 301</button>
+        <button class="btn" data-export="all">全部班級</button>
+      </div>
+      <div class="teacher-tools">
+        <button class="btn" id="rosterBtn" type="button">📋 微調學生名單</button>
+        <button class="btn-quiet" id="logoutBtn" type="button">登出教師模式</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="wallTitle">
+      <h2 id="wallTitle" class="section-title">💛 全班感恩分享牆</h2>
+      <div class="filters" id="filters" role="tablist">
+        <button class="filter on" data-filter="all">全部年級</button>
+        <button class="filter" data-filter="101">高一 (101)</button>
+        <button class="filter" data-filter="201">高二 (201)</button>
+        <button class="filter" data-filter="301">高三 (301)</button>
+      </div>
+      <div id="wall" class="wall"></div>
+    </section>
+  </main>
+
+  <footer class="wrap footer">永平高中進修部｜SEL 感恩微行動挑戰牆</footer>
+
+  <!-- 學生發表視窗 -->
+  <div class="modal" id="postModal" hidden role="dialog" aria-modal="true" aria-labelledby="postTitle">
+    <form class="modal-box" id="postForm" autocomplete="off">
+      <button type="button" class="close" data-close aria-label="關閉">✕</button>
+      <h2 id="postTitle" class="modal-title"></h2>
+      <p class="modal-sel" id="postSel"></p>
+
+      <div class="step">
+        <div class="step-no">1</div>
+        <div class="step-body">
+          <label class="label" for="classSel">我是哪一班？</label>
+          <select id="classSel" required>
+            <option value="">— 請選擇班級 —</option>
+          </select>
+          <label class="label" for="stuSel">我的座號和名字</label>
+          <select id="stuSel" required disabled>
+            <option value="">— 請先選班級 —</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-no">2</div>
+        <div class="step-body">
+          <label class="label" for="f1">😌 覺察情緒：做完這個行動後，我現在的心情感覺是…</label>
+          <textarea id="f1" rows="2" required maxlength="300" placeholder="例如：覺得肩膀放鬆了、心裡很平靜"></textarea>
+          <label class="label" for="f2">🙏 感恩與發現：我發現／我想感謝的是…</label>
+          <textarea id="f2" rows="2" required maxlength="300" placeholder="例如：感謝每天辛苦工作的自己、感謝家人的陪伴"></textarea>
+          <label class="label" for="f3">💪 心韌性自我鼓勵（已幫你寫好，可以修改）</label>
+          <textarea id="f3" rows="2" required maxlength="300"></textarea>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-no">3</div>
+        <div class="step-body">
+          <span class="label">📷 放一張照片（可以不放）</span>
+          <div class="photo-btns">
+            <label class="btn photo-btn">📸 用手機拍照
+              <input type="file" accept="image/*" capture="environment" id="camInput" hidden>
+            </label>
+            <label class="btn photo-btn">🖼️ 選擇照片檔
+              <input type="file" accept="image/*" id="fileInput" hidden>
+            </label>
+          </div>
+          <div id="preview" class="preview" hidden>
+            <img id="previewImg" alt="照片預覽">
+            <button type="button" class="btn-quiet" id="removePhoto">拿掉這張照片</button>
+          </div>
+        </div>
+      </div>
+
+      <p class="form-msg" id="postMsg" role="alert"></p>
+      <button type="submit" class="btn-submit" id="submitBtn">🌱 送出我的微行動分享</button>
+    </form>
+  </div>
+
+  <!-- 教師登入視窗 -->
+  <div class="modal" id="loginModal" hidden role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <form class="modal-box small" id="loginForm">
+      <button type="button" class="close" data-close aria-label="關閉">✕</button>
+      <h2 id="loginTitle" class="modal-title">教師管理登入</h2>
+      <label class="label" for="pwd">請輸入教師密碼</label>
+      <input type="password" id="pwd" required autocomplete="current-password">
+      <p class="form-msg" id="loginMsg" role="alert"></p>
+      <button type="submit" class="btn btn-wide">登入</button>
+    </form>
+  </div>
+
+  <!-- 名單編輯視窗 -->
+  <div class="modal" id="rosterModal" hidden role="dialog" aria-modal="true" aria-labelledby="rosterTitle">
+    <form class="modal-box" id="rosterForm">
+      <button type="button" class="close" data-close aria-label="關閉">✕</button>
+      <h2 id="rosterTitle" class="modal-title">📋 微調學生名單</h2>
+      <label class="label" for="rosterClass">選擇班級</label>
+      <select id="rosterClass"></select>
+      <label class="label" for="rosterText">一行一位，格式：「座號 姓名」（例如 01 王小明）。休學的同學直接刪掉那一行即可。</label>
+      <textarea id="rosterText" rows="14"></textarea>
+      <p class="form-msg" id="rosterMsg" role="alert"></p>
+      <button type="submit" class="btn btn-wide">儲存這班名單</button>
+    </form>
+  </div>
+
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-label="照片放大（點一下關閉）"><img id="lightboxImg" alt="放大的照片"><span>點一下關閉</span></div>
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="config.js"></script>
+  <script src="tasks.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
